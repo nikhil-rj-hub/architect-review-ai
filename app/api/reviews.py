@@ -7,13 +7,22 @@ from datetime import datetime, timezone
 from enum import Enum
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.schemas_input import ReviewRequest
-from app.core.schemas_result import Decision, DecisionAction, GateStatus, ReviewResult
-from app.db.persistence import create_review, get_review
+from app.core.schemas_result import Decision, DecisionAction, GateStatus, ReviewResult, ShortText
+from app.db.persistence import (
+    DecisionNotAllowed,
+    DuplicateDecision,
+    FindingNotFound,
+    InvalidReviewState,
+    ReviewNotFound,
+    append_decision,
+    create_review,
+    get_review,
+)
 from app.db.session import get_db
 
 logger = logging.getLogger(__name__)
@@ -60,6 +69,38 @@ class ReviewGetResponse(BaseModel):
     approvals: list[ApprovalStatus]
     created_at: datetime
     updated_at: datetime
+
+
+class DecisionCreateRequest(BaseModel):
+    """Request schema for recording a human decision on a finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: ShortText
+    action: DecisionAction
+    reviewer: ShortText
+    note: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_and_normalize(self) -> DecisionCreateRequest:
+        if not self.finding_id.strip():
+            raise ValueError("finding_id cannot be blank or whitespace-only.")
+        if not self.reviewer.strip():
+            raise ValueError("reviewer cannot be blank or whitespace-only.")
+        if self.note is not None:
+            stripped = self.note.strip()
+            self.note = stripped if stripped else None
+        return self
+
+
+class ReviewDecisionResponse(BaseModel):
+    """Response schema for a recorded human decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str
+    status: str
+    decision: Decision
 
 
 def _derive_approvals(result_json: dict | None, decisions_json: list[dict] | None) -> list[ApprovalStatus]:
@@ -192,4 +233,81 @@ def get_review_endpoint(
         approvals=approvals,
         created_at=_ensure_utc(run.created_at),
         updated_at=_ensure_utc(run.updated_at),
+    )
+
+
+@router.post(
+    "/{run_id}/decisions",
+    response_model=ReviewDecisionResponse,
+    status_code=status.HTTP_200_OK,
+)
+def record_decision_endpoint(
+    run_id: str,
+    request: DecisionCreateRequest,
+    db: Session = Depends(get_db),
+) -> ReviewDecisionResponse:
+    """Record a human decision on a finding requiring approval.
+
+    - Validates request using ``DecisionCreateRequest`` (extra fields forbidden).
+    - Constructs internal ``Decision`` model with server-generated UTC timestamp.
+    - Persists decision and auto-completes run if all required decisions are satisfied.
+    - Returns updated review status and recorded decision.
+    """
+    decision = Decision(
+        finding_id=request.finding_id.strip(),
+        action=request.action,
+        reviewer=request.reviewer.strip(),
+        note=request.note,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    try:
+        run = append_decision(db, run_id, decision)
+    except ReviewNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Review not found",
+        )
+    except FindingNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Finding not found",
+        )
+    except InvalidReviewState:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Review is not awaiting approval",
+        )
+    except DecisionNotAllowed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Decision not allowed for this finding",
+        )
+    except DuplicateDecision:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Decision already recorded for this finding",
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.error("Database error recording decision: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database service unavailable",
+        ) from None
+    except Exception as exc:
+        db.rollback()
+        logger.error("Unexpected error recording decision: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error",
+        ) from None
+
+    recorded_decision = Decision.model_validate(run.decisions_json[-1])
+    recorded_decision.timestamp = _ensure_utc(recorded_decision.timestamp)
+
+    return ReviewDecisionResponse(
+        run_id=run.id,
+        status=run.status,
+        decision=recorded_decision,
     )

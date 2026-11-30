@@ -39,6 +39,28 @@ from app.db.models import ReviewRun, ReviewStatus, utc_now
 
 logger = logging.getLogger(__name__)
 
+
+# Specific exception subclasses for decision recording
+class ReviewNotFound(ValueError):
+    """Raised when a review run cannot be found."""
+
+
+class FindingNotFound(ValueError):
+    """Raised when a finding is not found in the review result."""
+
+
+class InvalidReviewState(ValueError):
+    """Raised when a review is not in an allowed state for the operation."""
+
+
+class DecisionNotAllowed(ValueError):
+    """Raised when a decision is not permitted for the target finding."""
+
+
+class DuplicateDecision(ValueError):
+    """Raised when a decision already exists for the target finding."""
+
+
 # Single process-wide lock for all read-modify-write transitions
 _rw_lock = threading.Lock()
 
@@ -252,30 +274,30 @@ def append_decision(db: Session, run_id: str, decision: Decision) -> ReviewRun:
     with _rw_lock:
         run = db.query(ReviewRun).filter(ReviewRun.id == run_id).first()
         if not run:
-            raise ValueError(f"Review run '{run_id}' not found.")
+            raise ReviewNotFound(f"Review run '{run_id}' not found.")
 
         if run.status != ReviewStatus.AWAITING_APPROVAL.value:
-            raise ValueError(
+            raise InvalidReviewState(
                 f"Decisions can only be accepted while 'awaiting_approval' (current: '{run.status}')."
             )
 
         if not run.result_json:
-            raise ValueError("No results found for review run.")
+            raise DecisionNotAllowed("No results found for review run.")
 
         result = ReviewResult.model_validate(run.result_json)
         finding_map = {f.id.strip(): f for f in result.findings}
         fid = decision.finding_id.strip()
 
         if fid not in finding_map:
-            raise ValueError(f"Finding '{fid}' not found in review run results.")
+            raise FindingNotFound(f"Finding '{fid}' not found in review run results.")
 
         target_finding = finding_map[fid]
         if not target_finding.requires_approval or target_finding.gate_status == GateStatus.BLOCKED:
-            raise ValueError(f"Finding '{fid}' does not require human approval.")
+            raise DecisionNotAllowed(f"Finding '{fid}' does not require human approval.")
 
         existing_decisions = [Decision.model_validate(d) for d in (run.decisions_json or [])]
         if any(d.finding_id.strip() == fid for d in existing_decisions):
-            raise ValueError(f"Decision already exists for finding '{fid}'.")
+            raise DuplicateDecision(f"Decision already exists for finding '{fid}'.")
 
         try:
             # Append new decision
