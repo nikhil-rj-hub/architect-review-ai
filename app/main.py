@@ -32,6 +32,17 @@ async def lifespan(app: FastAPI):  # noqa: ANN201, ARG001
         settings.APP_ENV,
         settings.LOG_LEVEL,
     )
+
+    # Safely create application tables at startup without crashing if DB is unavailable
+    try:
+        from app.db.models import Base
+        from app.db.session import get_engine
+        engine = get_engine()
+        Base.metadata.create_all(bind=engine)
+        logger.info("Database schema initialized successfully")
+    except Exception as exc:
+        logger.warning("Database schema initialization deferred/failed: %s", type(exc).__name__)
+
     yield
 
 

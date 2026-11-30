@@ -83,6 +83,22 @@ def create_app_engine(database_url: str) -> Engine:
     return engine
 
 
+def reset_engine() -> None:
+    """Dispose and clear the cached application engine and sessionmaker.
+
+    Allows tests to isolate engines without breaking subsequent calls to
+    get_engine() or /health.
+    """
+    global _engine, _SessionLocal
+    if _engine is not None:
+        try:
+            _engine.dispose()
+        except Exception as exc:
+            logger.warning("Error disposing engine during reset: %s", exc)
+        _engine = None
+    _SessionLocal = None
+
+
 def get_engine() -> Engine:
     """Return the application-wide SQLAlchemy engine (created once)."""
     global _engine
