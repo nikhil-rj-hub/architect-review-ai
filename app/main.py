@@ -53,6 +53,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+from app.api.reviews import router as reviews_router  # noqa: E402
+
+app.include_router(reviews_router)
+
 
 def _check_database(db: Session) -> dict[str, Any]:
     """Run ``SELECT 1`` and return a status dict."""
