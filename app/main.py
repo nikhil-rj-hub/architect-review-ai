@@ -17,6 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.runner import get_review_runner
 from app.core.settings import Settings, get_settings
 from app.db.session import get_db
 
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):  # noqa: ANN201, ARG001
+async def lifespan(app: FastAPI):  # noqa: ANN201
     settings = get_settings()
     logging.basicConfig(level=settings.LOG_LEVEL)
     logger.info(
@@ -43,7 +44,15 @@ async def lifespan(app: FastAPI):  # noqa: ANN201, ARG001
     except Exception as exc:
         logger.warning("Database schema initialization deferred/failed: %s", type(exc).__name__)
 
-    yield
+    runner_provider = app.dependency_overrides.get(get_review_runner, get_review_runner)
+    runner = runner_provider()
+    app.state.review_runner = runner
+
+    try:
+        await runner.recover_on_startup()
+        yield
+    finally:
+        await runner.shutdown()
 
 
 app = FastAPI(

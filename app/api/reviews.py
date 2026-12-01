@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from enum import Enum
@@ -11,8 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.runner import (
+    ReviewRunner,
+    fail_pending_run_if_still_pending,
+    get_review_runner,
+)
 from app.core.schemas_input import ReviewRequest
 from app.core.schemas_result import Decision, DecisionAction, GateStatus, ReviewResult, ShortText
+from app.db.models import ReviewRun
 from app.db.persistence import (
     DecisionNotAllowed,
     DuplicateDecision,
@@ -146,15 +153,17 @@ def _ensure_utc(dt: datetime) -> datetime:
     response_model=ReviewCreateResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def submit_review(
+async def submit_review(
     request: ReviewRequest,
     db: Session = Depends(get_db),
+    runner: ReviewRunner = Depends(get_review_runner),
 ) -> ReviewCreateResponse:
     """Submit an architectural design review request.
 
     - Validates request using ``ReviewRequest``.
     - Creates review run record in ``pending`` status via ``create_review()``.
-    - Returns HTTP 201 with run ID, status and UTC timestamp.
+    - Schedules asynchronous pipeline execution via the in-process runner.
+    - Returns HTTP 201 immediately with run ID, ``pending`` status, and UTC timestamp.
     """
     try:
         run = create_review(db, request)
@@ -173,9 +182,40 @@ def submit_review(
             detail="Internal server error",
         ) from None
 
+    latest_status = run.status
+    try:
+        runner.enqueue(run.id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        err_type = type(exc).__name__
+        logger.error(
+            "Failed to enqueue review run '%s': %s",
+            run.id,
+            err_type,
+        )
+        updated = fail_pending_run_if_still_pending(
+            db,
+            run.id,
+            error_code=err_type,
+            message="Failed to schedule review execution.",
+        )
+        if updated is not None:
+            latest_status = updated.status
+        else:
+            try:
+                refreshed = db.query(ReviewRun).filter(ReviewRun.id == run.id).first()
+                if refreshed is not None:
+                    latest_status = refreshed.status
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+
     return ReviewCreateResponse(
         run_id=run.id,
-        status=run.status,
+        status=latest_status,
         created_at=_ensure_utc(run.created_at),
     )
 

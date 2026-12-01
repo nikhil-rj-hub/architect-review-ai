@@ -13,8 +13,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core import settings as settings_module
+from app.core.runner import get_review_runner, reset_review_runner
 from app.core.settings import Settings
-from app.db.session import create_app_engine, get_db
+from app.db.session import create_app_engine, get_db, reset_engine
 from app.main import app
 
 
@@ -27,12 +28,16 @@ def isolate_settings(monkeypatch):
     """Ensure tests never load .env and have isolated settings."""
     # Prevent Settings from reading .env file
     monkeypatch.setattr(Settings, "model_config", {"env_file": None, "extra": "ignore"})
-    # Reset singleton before test
+    # Reset singletons before test
+    reset_engine()
+    reset_review_runner()
     settings_module._settings = None
     yield
-    # Reset singleton after test
-    settings_module._settings = None
+    # Reset singletons after test
     app.dependency_overrides.clear()
+    reset_review_runner()
+    reset_engine()
+    settings_module._settings = None
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +96,19 @@ def test_health_failure_and_recovery(tmp_path: Path, monkeypatch):
         finally:
             session.close()
 
+    class _NoopRunner:
+        def enqueue(self, run_id: str) -> None:
+            return None
+
+        async def recover_on_startup(self) -> tuple[list[str], list[str]]:
+            return [], []
+
+        async def shutdown(self) -> None:
+            return None
+
     app.dependency_overrides[get_db] = _get_test_db
+    # Isolate runtime /health DB-outage probe from startup recovery fail-closed behaviour
+    app.dependency_overrides[get_review_runner] = lambda: _NoopRunner()
     settings_module._settings = Settings(DATABASE_URL=db_url, GEMINI_API_KEY=None)
 
     with TestClient(app) as client:

@@ -206,6 +206,36 @@ def update_status(db: Session, run_id: str, new_status: str | ReviewStatus) -> R
             raise
 
 
+def mark_pending_failed_if_still_pending(db: Session, run_id: str) -> ReviewRun | None:
+    """Atomically transition a run from 'pending' to 'failed' only if still 'pending'.
+
+    Performs a fresh database read inside ``_rw_lock``. Never overwrites a run
+    that has already transitioned to 'running' or another status.
+
+    Returns the updated ``ReviewRun`` when the transition occurred, or ``None``
+    when the run does not exist or is no longer in 'pending' status.
+    """
+    with _rw_lock:
+        db.expire_all()
+        run = (
+            db.query(ReviewRun)
+            .execution_options(populate_existing=True)
+            .filter(ReviewRun.id == run_id)
+            .first()
+        )
+        if run is None or run.status != ReviewStatus.PENDING.value:
+            return None
+        try:
+            run.status = ReviewStatus.FAILED.value
+            run.updated_at = utc_now()
+            db.commit()
+            db.refresh(run)
+            return run
+        except Exception:
+            db.rollback()
+            raise
+
+
 def save_results(db: Session, run_id: str, result: ReviewResult) -> ReviewRun:
     """Save partial or full review results. Only permitted while 'running'."""
     with _rw_lock:

@@ -16,6 +16,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core import settings as settings_module
+from app.core.runner import get_review_runner
 from app.core.schemas_input import ReviewRequest
 from app.core.schemas_result import (
     ConfidenceLabel,
@@ -124,7 +125,18 @@ def isolate_test_environment(tmp_path: Path, monkeypatch):
         finally:
             session.close()
 
+    class _NoopRunner:
+        def enqueue(self, run_id: str) -> None:
+            return None
+
+        async def recover_on_startup(self) -> tuple[list[str], list[str]]:
+            return [], []
+
+        async def shutdown(self) -> None:
+            return None
+
     app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_review_runner] = lambda: _NoopRunner()
 
     yield session_factory, engine
 

@@ -35,8 +35,10 @@ cp .env.example .env
 ### Run the Server
 
 ```bash
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8000 --workers 1
 ```
+
+> **Single-worker constraint:** Multiple Uvicorn workers (`--workers > 1`) are **unsupported** with the current SQLite and process-local locking/runner architecture (`_rw_lock` and in-process `asyncio.Semaphore`). Always run with `--workers 1`.
 
 The API will be available at `http://localhost:8000`. Check health at `http://localhost:8000/health`.
 
