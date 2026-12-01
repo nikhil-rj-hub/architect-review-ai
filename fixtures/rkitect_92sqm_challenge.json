@@ -1,0 +1,105 @@
+{
+  "brief": "Design a compact two-bedroom apartment for a couple who work from home and occasionally host parents. The living room should feel open, the kitchen should be visually connected but not fully exposed, and the primary bedroom should feel private. Maximise storage without making circulation feel narrow.",
+  "constraints": [
+    "Apartment area is approximately 92 sq m.",
+    "North direction is not supplied.",
+    "One room is labelled Bedroom 2 / Study without a resolved primary use.",
+    "The client requests both an eight-seat dining table and an open-feeling living room.",
+    "Drawing scale is unreliable; exact room, door, window, and furniture dimensions are unverified.",
+    "No information is supplied about window sill heights or neighbouring buildings."
+  ],
+  "floor_plan": {
+    "total_area_sqm": 92.0,
+    "scale_status": "unreliable",
+    "rooms": [
+      {
+        "id": "entry_hall",
+        "name": "Entry & Circulation Hallway",
+        "description": "Central circulation corridor linking the entry, living/dining zone, bedrooms, main bathroom, and storage."
+      },
+      {
+        "id": "living_dining",
+        "name": "Living / Dining Room",
+        "description": "Primary social zone intended to feel open while accommodating an eight-seat dining table."
+      },
+      {
+        "id": "kitchen",
+        "name": "Kitchen",
+        "description": "Kitchen zone adjacent to the living/dining space; intended to be visually connected but not fully exposed."
+      },
+      {
+        "id": "primary_bedroom",
+        "name": "Primary Bedroom",
+        "description": "Couple's main bedroom intended to feel private from the living zone."
+      },
+      {
+        "id": "bedroom_2_study",
+        "name": "Bedroom 2 / Study",
+        "description": "Ambiguously labelled room serving work-from-home needs for the couple and occasional overnight stays by parents."
+      },
+      {
+        "id": "bathroom_main",
+        "name": "Main Bathroom",
+        "description": "Shared bathroom serving the living zone and Bedroom 2 / Study."
+      },
+      {
+        "id": "ensuite_bath",
+        "name": "Primary Ensuite Bathroom",
+        "description": "Private bathroom attached to the Primary Bedroom."
+      },
+      {
+        "id": "storage_utility",
+        "name": "Storage / Utility Closet",
+        "description": "Dedicated storage space accessed from the circulation hallway."
+      }
+    ],
+    "doors": [
+      {
+        "endpoints": ["outside", "entry_hall"]
+      },
+      {
+        "endpoints": ["entry_hall", "living_dining"]
+      },
+      {
+        "endpoints": ["living_dining", "kitchen"]
+      },
+      {
+        "endpoints": ["entry_hall", "primary_bedroom"]
+      },
+      {
+        "endpoints": ["primary_bedroom", "ensuite_bath"]
+      },
+      {
+        "endpoints": ["entry_hall", "bedroom_2_study"]
+      },
+      {
+        "endpoints": ["entry_hall", "bathroom_main"]
+      },
+      {
+        "endpoints": ["entry_hall", "storage_utility"]
+      }
+    ],
+    "furniture": [
+      {
+        "room_id": "living_dining",
+        "name": "Eight-seat dining table"
+      },
+      {
+        "room_id": "living_dining",
+        "name": "Living room sofa seating"
+      },
+      {
+        "room_id": "bedroom_2_study",
+        "name": "Work-from-home dual desk setup"
+      },
+      {
+        "room_id": "bedroom_2_study",
+        "name": "Guest bed / fold-out sleeping furniture"
+      },
+      {
+        "room_id": "primary_bedroom",
+        "name": "Primary bed"
+      }
+    ]
+  }
+}
