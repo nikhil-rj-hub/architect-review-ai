@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.auth import require_api_key
 from app.core.runner import (
     ReviewRunner,
     fail_pending_run_if_still_pending,
@@ -34,7 +35,11 @@ from app.db.session import get_db
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/v1/reviews", tags=["reviews"])
+router = APIRouter(
+    prefix="/v1/reviews",
+    tags=["reviews"],
+    dependencies=[Depends(require_api_key)],
+)
 
 
 class ReviewCreateResponse(BaseModel):

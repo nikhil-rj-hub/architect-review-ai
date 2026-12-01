@@ -40,7 +40,41 @@ uvicorn app.main:app --reload --port 8000 --workers 1
 
 > **Single-worker constraint:** Multiple Uvicorn workers (`--workers > 1`) are **unsupported** with the current SQLite and process-local locking/runner architecture (`_rw_lock` and in-process `asyncio.Semaphore`). Always run with `--workers 1`.
 
-The API will be available at `http://localhost:8000`. Check health at `http://localhost:8000/health`.
+The API will be available at `http://localhost:8000`. Check health at `http://localhost:8000/health` (always public).
+
+### API Authentication (`APP_API_KEY` vs. `GEMINI_API_KEY`)
+
+The service uses **two distinct keys** with separate purposes:
+
+- **`APP_API_KEY` (Application API Key):** Protects all `/v1/reviews` endpoints (`POST /v1/reviews`, `GET /v1/reviews/{run_id}`, `POST /v1/reviews/{run_id}/decisions`). Clients supply it in either header:
+  - `X-API-Key: <your-app-api-key>`
+  - `Authorization: Bearer <your-app-api-key>`
+  - *(Do not send conflicting credentials across both headers — conflicting headers are rejected with HTTP `401`.)*
+- **`GEMINI_API_KEY` (Google Gemini Provider Key):** Server-side credential used solely by `app/llm/client.py` to call Google's Gemini API.
+  - **Security Warning:** **NEVER** expose `GEMINI_API_KEY` to a browser, frontend bundle, mobile client, or API response.
+
+#### Environment Rules (`APP_ENV`)
+
+- **`APP_ENV=development`** (local default):
+  - If `APP_API_KEY` is unset or blank, unauthenticated access to `/v1/reviews` is permitted with a development-only warning log.
+  - To test authentication locally, set `APP_API_KEY` in `.env` (for example, generated via `python -c "import secrets; print(secrets.token_urlsafe(32))"`): once configured, all `/v1/reviews` calls require that key even in development.
+- **`APP_ENV=production`** (or **any unknown / non-development** `APP_ENV` value):
+  - **Fails closed:** if `APP_API_KEY` is unset or blank, `/v1/reviews` returns HTTP `503`.
+  - If `APP_API_KEY` is configured, missing, malformed, conflicting, or invalid credentials return HTTP `401`.
+- **`GET /health`** remains public in all environments and never triggers Gemini calls or exposes secrets.
+
+Example authenticated request:
+
+```bash
+curl -X POST http://localhost:8000/v1/reviews \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <your-app-api-key>" \
+  -d '{"brief": "Design a 2-bedroom apartment."}'
+
+# Or using Bearer authentication:
+curl http://localhost:8000/v1/reviews/<run_id> \
+  -H "Authorization: Bearer <your-app-api-key>"
+```
 
 ### Run Tests
 
@@ -75,13 +109,14 @@ python -m app.db.verify_persistence read
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `DATABASE_URL` | Yes | — | `sqlite:////data/app.db` (note four slashes for absolute path) |
-| `GEMINI_API_KEY` | No* | — | Gemini API key from Google AI Studio |
+| `APP_ENV` | Yes (prod) | `development` | Set to `production` on deployed servers (enforces fail-closed auth) |
+| `APP_API_KEY` | Yes (prod) | — | Application key protecting `/v1/reviews` endpoints (distinct from `GEMINI_API_KEY`) |
+| `GEMINI_API_KEY` | No* | — | Server-side Gemini API key from Google AI Studio (never expose to browsers/frontends) |
 | `GEMINI_MODEL` | No | `gemini-3.1-flash-lite` | Gemini model identifier |
-| `APP_ENV` | No | `development` | Environment name |
 | `LOG_LEVEL` | No | `INFO` | Python log level |
 | `PORT` | Auto | `8000` | Set by Railway automatically |
 
-*Required for review analysis, not for startup.
+*Required for live LLM review analysis, not for startup.
 
 ### Railway Setup
 
@@ -89,8 +124,10 @@ python -m app.db.verify_persistence read
 2. Connect this repository or deploy from the Dockerfile
 3. Add a **Volume** mounted at `/data`
 4. Set environment variables:
+   - `APP_ENV=production`
+   - `APP_API_KEY=<strong-random-secret>`
    - `DATABASE_URL=sqlite:////data/app.db`
-   - `GEMINI_API_KEY=<your-key>`
+   - `GEMINI_API_KEY=<your-gemini-key>`
 5. **Disable sleep** (Settings → Networking → disable "Sleep after inactivity") for availability
 6. Deploy
 
