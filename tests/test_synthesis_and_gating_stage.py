@@ -256,6 +256,23 @@ def test_gate_preserves_valid_medium_finding_with_single_assumption():
     assert gated.gate_reason is None
 
 
+def test_gate_downgrades_derived_only_high_confidence_to_medium():
+    """Rubric: derived-only evidence without a direct verified input reference cannot retain HIGH confidence."""
+    original = _make_finding(
+        "F-DERIVED-ONLY",
+        confidence=ConfidenceLabel.HIGH,
+        evidence=[_ev_derived(source="app.tools.geometry.check", detail="computed_ratio=1.5")],
+        assumptions=[],
+    )
+    gated = gate_finding(original)
+
+    assert gated.confidence == ConfidenceLabel.MEDIUM
+    assert gated.gate_status == GateStatus.DOWNGRADED
+    assert gated.gate_reason is not None and "derived" in gated.gate_reason.lower()
+    assert original.confidence == ConfidenceLabel.HIGH
+    assert original.gate_status == GateStatus.PASSED
+
+
 def test_gate_downgrades_high_confidence_when_material_assumption_present():
     """Rubric: HIGH requires no material assumption; single assumption downgrades HIGH -> MEDIUM."""
     original = _make_finding(

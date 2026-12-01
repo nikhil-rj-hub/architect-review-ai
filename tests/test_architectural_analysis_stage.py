@@ -797,3 +797,235 @@ async def test_no_mutation_of_request_or_accumulated_result():
     assert accumulated.model_dump() == acc_snap
     assert output.requirements == []
     assert "Existing gap" not in output.missing_information
+
+
+# ---------------------------------------------------------------------------
+# 33–37. Evidence-Gate Regression Tests (Audit Gaps)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_blocking_mixed_valid_and_unknown_evidence_ids():
+    """33. Mixed valid and unknown evidence IDs must block the entire finding cleanly."""
+    plan = _full_floor_plan(north=180.0)
+    sentinel = "MIXED_ID_HALLUCINATION_SENTINEL"
+    fake = FakeGeminiClient(
+        response={
+            "dimensions": {
+                "circulation": {
+                    "findings": [
+                        {
+                            "title": f"Mixed IDs {sentinel}",
+                            "description": f"{sentinel} claims door[0] has an issue.",
+                            "design_consequence": f"Consequence {sentinel}",
+                            "recommended_action": f"Action {sentinel}",
+                            "severity": "high",
+                            "evidence_ids": ["EV_DOOR:0", "EV_INVENTED_999"],
+                            "layout_change": True,
+                        }
+                    ]
+                },
+                "daylight": {"findings": []},
+                "privacy": {"findings": []},
+                "clearance": {"findings": []},
+                "adjacency": {"findings": []},
+            }
+        }
+    )
+
+    stage = ArchitecturalAnalysisStage(gemini_client=fake)
+    output = await stage.execute(ReviewRequest(brief="Home.", floor_plan=plan), ReviewResult())
+
+    blocked = [f for f in output.findings if f.gate_status == GateStatus.BLOCKED]
+    assert len(blocked) == 1
+    bf = blocked[0]
+    assert bf.confidence == ConfidenceLabel.NOT_ASSESSABLE
+    assert bf.requires_approval is False
+    assert bf.gate_reason is not None and "unknown evidence id" in bf.gate_reason.lower()
+    assert sentinel not in f"{bf.title} {bf.description} {bf.design_consequence} {bf.recommended_action}"
+    assert [f for f in output.findings if f.id.startswith("arch_circulation:")] == []
+    assert output.degraded is True
+    status_by_dim = {sr.stage_name: sr.status for sr in output.stage_results}
+    assert status_by_dim["circulation"] == StageStatus.DEGRADED
+
+
+@pytest.mark.anyio
+async def test_blocking_uncited_measurement_from_other_room():
+    """34. Real measurement from EV_ROOM:living (6.0 m) used while citing only EV_DOOR:0 must block."""
+    plan = _full_floor_plan(north=180.0)
+    sentinel = "UNCITED_LIVING_MEASUREMENT_SENTINEL"
+    fake = FakeGeminiClient(
+        response={
+            "dimensions": {
+                "circulation": {
+                    "findings": [
+                        {
+                            "title": "Cross-referenced room span",
+                            "description": f"{sentinel} Entry door approach spans 6.0 m without landing.",
+                            "design_consequence": "Long travel path.",
+                            "recommended_action": "Confirm entry span.",
+                            "severity": "medium",
+                            "evidence_ids": ["EV_DOOR:0"],  # EV_DOOR:0 has 0.9 m only, NOT 6.0 m
+                            "layout_change": False,
+                        }
+                    ]
+                },
+                "daylight": {"findings": []},
+                "privacy": {"findings": []},
+                "clearance": {"findings": []},
+                "adjacency": {"findings": []},
+            }
+        }
+    )
+
+    stage = ArchitecturalAnalysisStage(gemini_client=fake)
+    output = await stage.execute(ReviewRequest(brief="Home.", floor_plan=plan), ReviewResult())
+
+    blocked = [f for f in output.findings if f.gate_status == GateStatus.BLOCKED]
+    assert len(blocked) == 1
+    bf = blocked[0]
+    assert bf.confidence == ConfidenceLabel.NOT_ASSESSABLE
+    assert bf.requires_approval is False
+    assert bf.gate_reason is not None and "measurement absent" in bf.gate_reason.lower()
+    assert sentinel not in f"{bf.title} {bf.description} {bf.design_consequence} {bf.recommended_action}"
+    assert "6.0" not in bf.description
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "claim_text",
+    [
+        "Living Room receives only 300 lux near the window.",
+        "Living Room has an inadequate daylight factor across the floor plate.",
+        "Living Room receives weak foot-candles away from the facade.",
+        "Adjacent wall produces a steep overshadowing angle at the window.",
+    ],
+)
+async def test_blocking_unsupported_daylight_metrics(claim_text: str):
+    """35. Claims asserting lux, daylight factor, foot-candles, or overshadowing angle are blocked."""
+    plan = _full_floor_plan(north=180.0)
+    sentinel = "DAYLIGHT_METRIC_HALLUCINATION_SENTINEL"
+    fake = FakeGeminiClient(
+        response={
+            "dimensions": {
+                "circulation": {"findings": []},
+                "daylight": {
+                    "findings": [
+                        {
+                            "title": "Unsupported daylight metric",
+                            "description": f"{sentinel} {claim_text}",
+                            "design_consequence": "Low illuminance.",
+                            "recommended_action": "Increase glazing.",
+                            "severity": "medium",
+                            "evidence_ids": ["EV_WIN:living"],
+                            "layout_change": False,
+                        }
+                    ]
+                },
+                "privacy": {"findings": []},
+                "clearance": {"findings": []},
+                "adjacency": {"findings": []},
+            }
+        }
+    )
+
+    stage = ArchitecturalAnalysisStage(gemini_client=fake)
+    output = await stage.execute(ReviewRequest(brief="Home.", floor_plan=plan), ReviewResult())
+
+    blocked = [f for f in output.findings if f.gate_status == GateStatus.BLOCKED]
+    assert len(blocked) == 1
+    bf = blocked[0]
+    assert bf.confidence == ConfidenceLabel.NOT_ASSESSABLE
+    assert bf.requires_approval is False
+    assert bf.gate_reason is not None and "daylight metrics" in bf.gate_reason.lower()
+    assert sentinel not in f"{bf.title} {bf.description} {bf.design_consequence} {bf.recommended_action}"
+
+
+@pytest.mark.anyio
+async def test_orientation_claim_allowed_when_north_direction_supplied():
+    """36. Contrast: orientation claim grounded in supplied EV_NORTH is not blocked."""
+    plan = _full_floor_plan(north=180.0)
+    fake = FakeGeminiClient(
+        response={
+            "dimensions": {
+                "circulation": {"findings": []},
+                "daylight": {
+                    "findings": [
+                        {
+                            "title": "Afternoon solar exposure on Living Room glazing",
+                            "description": (
+                                "With north_direction=180.0 degrees, the Living Room window may "
+                                "receive direct afternoon sun depending on facade orientation."
+                            ),
+                            "design_consequence": "Potential late-day glare and solar heat gain.",
+                            "recommended_action": "Confirm external shading strategy with client.",
+                            "severity": "low",
+                            "evidence_ids": ["EV_NORTH", "EV_WIN:living"],
+                            "layout_change": False,
+                        }
+                    ]
+                },
+                "privacy": {"findings": []},
+                "clearance": {"findings": []},
+                "adjacency": {"findings": []},
+            }
+        }
+    )
+
+    stage = ArchitecturalAnalysisStage(gemini_client=fake)
+    output = await stage.execute(ReviewRequest(brief="Home.", floor_plan=plan), ReviewResult())
+
+    assert [f for f in output.findings if f.gate_status == GateStatus.BLOCKED] == []
+    daylight_findings = [f for f in output.findings if f.id.startswith("arch_daylight:")]
+    assert len(daylight_findings) == 1
+    df = daylight_findings[0]
+    assert df.gate_status == GateStatus.PASSED
+    assert df.confidence == ConfidenceLabel.MEDIUM
+    assert df.requires_approval is True
+    assert any(ev.source == "floor_plan.north_direction" for ev in df.evidence)
+    status_by_dim = {sr.stage_name: sr.status for sr in output.stage_results}
+    assert status_by_dim["daylight"] == StageStatus.RUN
+
+
+@pytest.mark.anyio
+async def test_unitless_number_boundary_is_not_blocked_by_measurement_regex():
+    """37. Documents current boundary: unitless numbers without measurement units are not blocked,
+    but remain capped at MEDIUM confidence with 'Model interpretation' assumption and requires_approval=True."""
+    plan = _full_floor_plan(north=180.0)
+    fake = FakeGeminiClient(
+        response={
+            "dimensions": {
+                "circulation": {
+                    "findings": [
+                        {
+                            "title": "Central Living Room hub",
+                            "description": "The Living Room connects 3 adjacent zones along one primary path.",
+                            "design_consequence": "Cross-traffic crosses the main seating space.",
+                            "recommended_action": "Confirm whether seating zone separation is desired.",
+                            "severity": "low",
+                            "evidence_ids": ["EV_ROOM:living"],
+                            "layout_change": False,
+                        }
+                    ]
+                },
+                "daylight": {"findings": []},
+                "privacy": {"findings": []},
+                "clearance": {"findings": []},
+                "adjacency": {"findings": []},
+            }
+        }
+    )
+
+    stage = ArchitecturalAnalysisStage(gemini_client=fake)
+    output = await stage.execute(ReviewRequest(brief="Home.", floor_plan=plan), ReviewResult())
+
+    model_circ = [f for f in output.findings if f.id.startswith("arch_circulation:")]
+    assert len(model_circ) == 1
+    cf = model_circ[0]
+    assert cf.gate_status == GateStatus.PASSED
+    assert cf.confidence == ConfidenceLabel.MEDIUM
+    assert cf.requires_approval is True
+    assert any(
+        ev.type == EvidenceType.ASSUMPTION and "model interpretation" in ev.detail.lower()
+        for ev in cf.evidence
+    )
