@@ -19,8 +19,9 @@ cd architect-review-ai
 
 # Create and activate a virtual environment
 python -m venv .venv
-# Windows:
-.venv\Scripts\activate
+# Windows (PowerShell):
+.\.venv\Scripts\Activate.ps1
+# (If PowerShell script execution is disabled, run commands directly via .\.venv\Scripts\python.exe -m ...)
 # Linux/macOS:
 source .venv/bin/activate
 
@@ -36,11 +37,25 @@ cp .env.example .env
 
 ```bash
 uvicorn app.main:app --reload --port 8000 --workers 1
+# Windows PowerShell without venv activation:
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000 --workers 1
 ```
 
 > **Single-worker constraint:** Multiple Uvicorn workers (`--workers > 1`) are **unsupported** with the current SQLite and process-local locking/runner architecture (`_rw_lock` and in-process `asyncio.Semaphore`). Always run with `--workers 1`.
 
-The API will be available at `http://localhost:8000`. Check health at `http://localhost:8000/health` (always public).
+The API will be available at `http://localhost:8000`:
+- Health check (always public): `http://localhost:8000/health`
+- Interactive Swagger UI: `http://localhost:8000/docs`
+
+### Run with Docker
+
+```bash
+# Build image (from architect-review-ai/)
+docker build -t architect-review-ai .
+
+# Run with persistent /data volume (Dockerfile sets APP_ENV=production and DATABASE_URL=sqlite:////data/app.db)
+docker run --rm -p 8000:8000 -v app-data:/data -e "APP_API_KEY=your-app-api-key" -e "GEMINI_API_KEY=your-gemini-api-key" architect-review-ai
+```
 
 ### API Authentication (`APP_API_KEY` vs. `GEMINI_API_KEY`)
 
@@ -63,17 +78,30 @@ The service uses **two distinct keys** with separate purposes:
   - If `APP_API_KEY` is configured, missing, malformed, conflicting, or invalid credentials return HTTP `401`.
 - **`GET /health`** remains public in all environments and never triggers Gemini calls or exposes secrets.
 
-Example authenticated request:
+Example authenticated requests (use `curl.exe` in Windows PowerShell):
 
 ```bash
+# 1. Brief-only review submission (X-API-Key)
 curl -X POST http://localhost:8000/v1/reviews \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: <your-app-api-key>" \
+  -H "X-API-Key: your-app-api-key" \
   -d '{"brief": "Design a 2-bedroom apartment."}'
 
-# Or using Bearer authentication:
+# 2. Fixture-backed structured floor-plan submission (92 sq m challenge fixture)
+curl -X POST http://localhost:8000/v1/reviews \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-app-api-key" \
+  --data-binary @fixtures/rkitect_92sqm_challenge.json
+
+# 3. Poll review status, findings, and pending approvals (Bearer auth)
 curl http://localhost:8000/v1/reviews/<run_id> \
-  -H "Authorization: Bearer <your-app-api-key>"
+  -H "Authorization: Bearer your-app-api-key"
+
+# 4. Record an architect decision ("accept" or "reject") for an awaiting_approval finding
+curl -X POST http://localhost:8000/v1/reviews/<run_id>/decisions \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-app-api-key" \
+  -d '{"finding_id": "<finding_id>", "action": "accept", "reviewer": "Lead Architect", "note": "Approved after checking circulation impact."}'
 ```
 
 ### Run Tests
@@ -108,13 +136,13 @@ python -m app.db.verify_persistence read
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `DATABASE_URL` | Yes | — | `sqlite:////data/app.db` (note four slashes for absolute path) |
-| `APP_ENV` | Yes (prod) | `development` | Set to `production` on deployed servers (enforces fail-closed auth) |
+| `DATABASE_URL` | Yes | `sqlite:///data/app.db` (`settings.py`); `sqlite:////data/app.db` (`Dockerfile`) | On Railway, mount `/data` and keep `sqlite:////data/app.db` (four slashes for absolute path) |
+| `APP_ENV` | Yes (prod) | `development` (`settings.py`); `production` (`Dockerfile`) | Set to `production` on deployed servers (enforces fail-closed auth) |
 | `APP_API_KEY` | Yes (prod) | — | Application key protecting `/v1/reviews` endpoints (distinct from `GEMINI_API_KEY`) |
 | `GEMINI_API_KEY` | No* | — | Server-side Gemini API key from Google AI Studio (never expose to browsers/frontends) |
 | `GEMINI_MODEL` | No | `gemini-3.1-flash-lite` | Gemini model identifier |
 | `LOG_LEVEL` | No | `INFO` | Python log level |
-| `PORT` | Auto | `8000` | Set by Railway automatically |
+| `PORT` | Auto | `8000` (`Dockerfile` / runtime only) | Set by Railway automatically; not a Pydantic app setting |
 
 *Required for live LLM review analysis, not for startup.
 
@@ -146,17 +174,20 @@ python -m app.db.verify_persistence read
 
 ```
 app/
-  main.py          # FastAPI app and /health endpoint
-  api/             # HTTP route handlers (later milestones)
-  core/            # Settings, orchestrator, planner, run state
-  stages/          # Specialist analysis stages
-  tools/           # File loading and geometry utilities
-  guard/           # Evidence gate and approval rules
-  llm/             # All model interaction (Gemini)
-  db/              # Database persistence
-tests/             # Pytest test suite
-fixtures/          # Test input files
-docs/              # Architecture, development log, rubric
+  main.py              # FastAPI app, lifespan recovery/shutdown, and public /health endpoint
+  api/reviews.py       # Protected /v1/reviews endpoints (submit, retrieve, decisions)
+  core/                # Settings, auth, input/result schemas, orchestrator, ReviewRunner
+  stages/              # 4 sequential stages (requirements, uncertainty, analysis, synthesis)
+  tools/geometry.py    # Deterministic floor-plan geometry checks (no LLM calls)
+  guard/               # Centralised evidence gate, confidence rubric, and approval rules
+  llm/                 # Reusable Gemini REST client (bounded retries) and CLI verify script
+  db/                  # SQLite WAL engine, ReviewRun model, locked persistence, verify script
+tests/                 # Pytest test suite (isolated temp DBs, no live network calls)
+fixtures/              # Synthetic sample payloads (rkitect_92sqm_challenge.json, README.md)
+docs/                  # Architecture diagrams and confidence rubric
+DEVELOPMENT_LOG.md     # Chronological engineering log, decisions, and corrections
+AUTHORSHIP.md          # Human, AI-assisted, and third-party attribution
+AGENTS.md              # Engineering guide and safety rules for coding agents
 ```
 
 ## License
