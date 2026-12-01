@@ -6,9 +6,12 @@ no live network requests, and no real Gemini API calls.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import traceback
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from typing import Any
 
 import httpx
@@ -16,9 +19,13 @@ import pytest
 
 from app.core.settings import Settings
 from app.llm.client import (
+    DEFAULT_BASE_DELAY_S,
     DEFAULT_CONNECT_TIMEOUT_S,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_DELAY_S,
     DEFAULT_POOL_TIMEOUT_S,
     DEFAULT_READ_TIMEOUT_S,
+    DEFAULT_RETRY_BUDGET_S,
     DEFAULT_WRITE_TIMEOUT_S,
     GEMINI_API_BASE,
     GeminiClient,
@@ -39,8 +46,13 @@ from app.llm.client import (
 
 @pytest.fixture(autouse=True)
 def prevent_env_file_loading(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure Settings never reads any real .env file during tests."""
+    """Ensure Settings never reads any real .env file and existing tests never sleep."""
     monkeypatch.setattr(Settings, "model_config", {"env_file": None, "extra": "ignore"})
+
+    async def _instant_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.llm.client.asyncio.sleep", _instant_sleep)
 
 
 def _make_settings(
@@ -533,3 +545,530 @@ async def test_secrets_never_leaked_in_exceptions_tracebacks_attributes_or_logs(
         assert secret not in exc_attrs_repr
         assert secret not in formatted_tb
         assert secret not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 23. Milestone 2.3.5 — Bounded Retries, Backoff, Retry-After, and Budget
+# ---------------------------------------------------------------------------
+
+
+class _FakeClock:
+    """Deterministic monotonic clock advancing explicitly on simulated waits."""
+
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+    async def sleep(self, delay: float) -> None:
+        self.sleeps.append(delay)
+        self.now += delay
+
+
+@pytest.mark.anyio
+async def test_retry_1_first_503_then_second_succeeds(caplog: pytest.LogCaptureFixture):
+    """Retry 1: First attempt returns 503, second attempt returns 200 and succeeds."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, text="Service Unavailable")
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"ok": true}'}]))
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+        jitter=lambda: 0.5,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.llm.client"):
+        result = await client.generate_json("Transient 503 test")
+
+    assert result == {"ok": True}
+    assert attempts == 2
+    assert clock.sleeps == [pytest.approx(DEFAULT_BASE_DELAY_S * 0.75)]
+    assert "attempt 1/3" in caplog.text
+    assert "503" in caplog.text
+    assert "scheduling retry 2/3" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_retry_2_two_503s_then_third_succeeds():
+    """Retry 2: First two attempts return 503, third succeeds with exponential backoff."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            return httpx.Response(503, text="Service Unavailable")
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"recovered": 3}'}]))
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+        jitter=lambda: 1.0,
+    )
+
+    result = await client.generate_json("Two 503s then success")
+
+    assert result == {"recovered": 3}
+    assert attempts == 3
+    assert clock.sleeps == [
+        pytest.approx(DEFAULT_BASE_DELAY_S),
+        pytest.approx(DEFAULT_BASE_DELAY_S * 2.0),
+    ]
+
+
+@pytest.mark.anyio
+async def test_retry_3_all_three_503s_exhaust_and_raise_http_status_error(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Retry 3: All 3 attempts return 503 -> stops at max_attempts and raises GeminiHTTPStatusError(503)."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, text="Service Unavailable")
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+        jitter=lambda: 0.0,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.llm.client"):
+        with pytest.raises(GeminiHTTPStatusError) as exc_info:
+            await client.generate_json("Persistent 503")
+
+    assert attempts == DEFAULT_MAX_ATTEMPTS == 3
+    assert len(clock.sleeps) == 2
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert "attempt 3/3" in caplog.text
+    assert "retries exhausted" in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("transient_status", [429, 500, 502, 504])
+async def test_retry_4_http_429_and_5xx_retry_and_succeed(transient_status: int):
+    """Retry 4: HTTP 429 (and 500/502/504) retries and succeeds."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(transient_status, text="Transient error")
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"status": "recovered"}'}]))
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+        jitter=lambda: 0.5,
+    )
+
+    result = await client.generate_json("Transient status test")
+
+    assert result == {"status": "recovered"}
+    assert attempts == 2
+    assert len(clock.sleeps) == 1
+
+
+@pytest.mark.anyio
+async def test_retry_5_http_400_does_not_retry(caplog: pytest.LogCaptureFixture):
+    """Retry 5: HTTP 400 fails immediately without retrying."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(400, text="Bad Request")
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.llm.client"):
+        with pytest.raises(GeminiHTTPStatusError) as exc_info:
+            await client.generate_json("Bad request")
+
+    assert attempts == 1
+    assert clock.sleeps == []
+    assert exc_info.value.status_code == 400
+    assert "not retrying" in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status_code", [401, 403, 404])
+async def test_retry_6_http_401_403_404_do_not_retry(status_code: int):
+    """Retry 6: Permanent 4xx statuses (401/403/404) do not retry."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(status_code, text="Permanent client error")
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+    )
+
+    with pytest.raises(GeminiHTTPStatusError) as exc_info:
+        await client.generate_json("Auth/client error")
+
+    assert attempts == 1
+    assert clock.sleeps == []
+    assert exc_info.value.status_code == status_code
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "response_factory",
+    [
+        lambda: httpx.Response(200, content=b"not-valid-http-json"),
+        lambda: httpx.Response(200, json=_ok_gemini_body([{"text": "{broken-model-json"}])),
+        lambda: httpx.Response(200, json={"candidates": []}),
+        lambda: httpx.Response(200, json=_ok_gemini_body([{"text": "[1, 2, 3]"}])),
+    ],
+)
+async def test_retry_7_invalid_json_and_structure_do_not_retry(response_factory: Any):
+    """Retry 7: Invalid JSON and malformed Gemini response structures never retry."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return response_factory()
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+    )
+
+    with pytest.raises(GeminiInvalidResponseError):
+        await client.generate_json("Invalid JSON test")
+
+    assert attempts == 1
+    assert clock.sleeps == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "exc_cls",
+    [httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError],
+)
+async def test_retry_8_connection_error_retries_and_succeeds(exc_cls: type[httpx.RequestError]):
+    """Retry 8: Connection/network errors retry and succeed on recovery."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise exc_cls("temporary network failure", request=request)
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"connected": true}'}]))
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+        jitter=lambda: 0.5,
+    )
+
+    result = await client.generate_json("Connection retry test")
+
+    assert result == {"connected": True}
+    assert attempts == 2
+    assert len(clock.sleeps) == 1
+
+
+@pytest.mark.anyio
+async def test_retry_9_timeout_retries_within_budget_and_stops_when_budget_exhausted(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Retry 9: Timeouts retry within budget, clamp retry timeout, and stop once retry_budget_s is exhausted."""
+    # Part A: Fast timeout recovers on attempt 2
+    attempts_a = 0
+    clock_a = _FakeClock()
+
+    def fast_timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_a
+        attempts_a += 1
+        clock_a.advance(5.0)
+        if attempts_a == 1:
+            raise httpx.ConnectTimeout("connect timed out", request=request)
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"ok": true}'}]))
+
+    client_a = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(fast_timeout_handler),
+        sleep=clock_a.sleep,
+        clock=clock_a,
+        jitter=lambda: 1.0,
+    )
+    assert await client_a.generate_json("Fast timeout") == {"ok": True}
+    assert attempts_a == 2
+
+    # Part B: Slow 30s ReadTimeouts exhaust the 60s retry budget after 2 attempts (never waits for 3rd 30s call)
+    attempts_b = 0
+    seen_read_timeouts: list[float | None] = []
+    clock_b = _FakeClock(start=0.0)
+
+    def slow_timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_b
+        attempts_b += 1
+        req_timeout = request.extensions.get("timeout", {})
+        read_t = req_timeout.get("read")
+        seen_read_timeouts.append(read_t)
+        # Simulate the request consuming its full read timeout
+        clock_b.advance(read_t if read_t is not None else DEFAULT_READ_TIMEOUT_S)
+        raise httpx.ReadTimeout("read timed out", request=request)
+
+    client_b = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(slow_timeout_handler),
+        retry_budget_s=DEFAULT_RETRY_BUDGET_S,
+        sleep=clock_b.sleep,
+        clock=clock_b,
+        jitter=lambda: 1.0,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.llm.client"):
+        with pytest.raises(GeminiTimeoutError) as exc_info:
+            await client_b.generate_json("Slow timeout budget test")
+
+    assert attempts_b == 2
+    assert clock_b.sleeps == [pytest.approx(1.0)]
+    # Attempt 1 used full 30s read timeout; attempt 2 was clamped to remaining 29.0s budget
+    assert seen_read_timeouts == [pytest.approx(30.0), pytest.approx(29.0)]
+    assert clock_b.now == pytest.approx(DEFAULT_RETRY_BUDGET_S)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert "retry_budget_exceeded" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_retry_10_retry_after_header_numeric_and_http_date_respected():
+    """Retry 10: Valid Retry-After headers (delay-seconds and HTTP-date) control retry delay."""
+    # Numeric Retry-After
+    attempts_num = 0
+    clock_num = _FakeClock()
+
+    def numeric_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_num
+        attempts_num += 1
+        if attempts_num == 1:
+            return httpx.Response(429, headers={"Retry-After": "4"}, text="Rate limited")
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"ok": "numeric"}'}]))
+
+    client_num = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(numeric_handler),
+        sleep=clock_num.sleep,
+        clock=clock_num,
+        jitter=lambda: 0.0,
+    )
+    assert await client_num.generate_json("Numeric Retry-After") == {"ok": "numeric"}
+    assert clock_num.sleeps == [pytest.approx(4.0)]
+
+    # HTTP-date Retry-After
+    fixed_now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+    retry_date = format_datetime(fixed_now + timedelta(seconds=6), usegmt=True)
+    attempts_date = 0
+    clock_date = _FakeClock()
+
+    def date_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_date
+        attempts_date += 1
+        if attempts_date == 1:
+            return httpx.Response(503, headers={"Retry-After": retry_date}, text="Overloaded")
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"ok": "date"}'}]))
+
+    client_date = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(date_handler),
+        sleep=clock_date.sleep,
+        clock=clock_date,
+        utc_now=lambda: fixed_now,
+    )
+    assert await client_date.generate_json("HTTP-date Retry-After") == {"ok": "date"}
+    assert clock_date.sleeps == [pytest.approx(6.0)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("invalid_retry_after", ["", "   ", "-5", "abc", "NaN", "inf", "-inf"])
+async def test_retry_11a_invalid_retry_after_falls_back_safely_to_backoff(
+    invalid_retry_after: str,
+):
+    """Retry 11a: Invalid Retry-After values fall back safely to bounded exponential backoff."""
+    attempts = 0
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(
+                503,
+                headers={"Retry-After": invalid_retry_after},
+                text="Unavailable",
+            )
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"ok": true}'}]))
+
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+        jitter=lambda: 0.5,
+    )
+    assert await client.generate_json("Invalid Retry-After") == {"ok": True}
+    assert attempts == 2
+    assert clock.sleeps == [pytest.approx(DEFAULT_BASE_DELAY_S * 0.75)]
+
+
+@pytest.mark.anyio
+async def test_retry_11b_excessive_retry_after_is_capped_and_respects_budget():
+    """Retry 11b: Excessive Retry-After is capped to max_delay_s and never exceeds retry_budget_s."""
+    # Part A: Excessive Retry-After capped to max_delay_s when within budget
+    attempts_a = 0
+    clock_a = _FakeClock()
+
+    def excessive_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_a
+        attempts_a += 1
+        if attempts_a == 1:
+            return httpx.Response(429, headers={"Retry-After": "3600"}, text="Rate limited")
+        return httpx.Response(200, json=_ok_gemini_body([{"text": '{"ok": "capped"}'}]))
+
+    client_a = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(excessive_handler),
+        max_delay_s=DEFAULT_MAX_DELAY_S,
+        sleep=clock_a.sleep,
+        clock=clock_a,
+    )
+    assert await client_a.generate_json("Excessive Retry-After") == {"ok": "capped"}
+    assert clock_a.sleeps == [pytest.approx(DEFAULT_MAX_DELAY_S)]
+
+    # Part B: When Retry-After delay exceeds remaining budget, exhaust immediately without sleeping
+    attempts_b = 0
+    clock_b = _FakeClock()
+
+    def budget_too_small_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_b
+        attempts_b += 1
+        return httpx.Response(429, headers={"Retry-After": "8"}, text="Rate limited")
+
+    client_b = GeminiClient(
+        settings=_make_settings(),
+        transport=httpx.MockTransport(budget_too_small_handler),
+        retry_budget_s=5.0,
+        sleep=clock_b.sleep,
+        clock=clock_b,
+    )
+    with pytest.raises(GeminiRateLimitError):
+        await client_b.generate_json("Budget smaller than Retry-After")
+
+    assert attempts_b == 1
+    assert clock_b.sleeps == []
+
+
+@pytest.mark.anyio
+async def test_retry_12_no_secrets_prompts_or_bodies_in_retry_logs(
+    caplog: pytest.LogCaptureFixture,
+):
+    """Retry 12: Retry and exhaustion logs never contain API keys, prompts, or raw response bodies."""
+    secret_key = "GEMINI_RETRY_SECRET_KEY_123456"
+    secret_prompt = "CONFIDENTIAL_RETRY_PROMPT_CLIENT_BRIEF_7890"
+    secret_body = "RAW_GEMINI_503_BODY_SENSITIVE_XYZ"
+    clock = _FakeClock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            headers={"Retry-After": "1"},
+            text=f"upstream error: {secret_body} key={secret_key}",
+        )
+
+    client = GeminiClient(
+        settings=_make_settings(api_key=secret_key),
+        transport=httpx.MockTransport(handler),
+        sleep=clock.sleep,
+        clock=clock,
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(GeminiHTTPStatusError) as exc_info:
+            await client.generate_json(secret_prompt)
+
+    assert exc_info.value.status_code == 503
+    assert "attempt 1/3" in caplog.text
+    assert "attempt 2/3" in caplog.text
+    assert "attempt 3/3" in caplog.text
+    assert "retries exhausted" in caplog.text
+    for secret in (secret_key, secret_prompt, secret_body):
+        assert secret not in caplog.text
+        assert secret not in str(exc_info.value)
+
+
+@pytest.mark.anyio
+async def test_retry_cancellation_propagates_and_closes_client():
+    """CancelledError during retry backoff propagates immediately and closes transport."""
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, text="Service Unavailable")
+
+    async def cancelling_sleep(_delay: float) -> None:
+        raise asyncio.CancelledError()
+
+    transport = TrackingMockTransport(handler)
+    client = GeminiClient(
+        settings=_make_settings(),
+        transport=transport,
+        sleep=cancelling_sleep,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.generate_json("Cancel during backoff")
+
+    assert attempts == 1
+    assert transport.aclose_count == 1
