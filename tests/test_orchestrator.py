@@ -136,6 +136,7 @@ def _make_evidence() -> list[EvidenceItem]:
 def _make_finding(
     fid: str,
     *,
+    severity: Severity = Severity.MEDIUM,
     requires_approval: bool = False,
     gate_status: GateStatus = GateStatus.PASSED,
 ) -> Finding:
@@ -144,9 +145,9 @@ def _make_finding(
         title=f"Finding {fid}",
         description="Test finding description.",
         category=FindingCategory.CIRCULATION,
-        severity=Severity.HIGH,
+        severity=severity,
         design_consequence="Impacts design.",
-        recommended_action="Review layout.",
+        recommended_action="Confirm dimensions.",
         confidence=ConfidenceLabel.MEDIUM,
         evidence=_make_evidence(),
         requires_approval=requires_approval,
@@ -199,6 +200,8 @@ async def test_successful_orchestration_default_registry(isolate_test_environmen
 
     class _EmptyFakeGemini:
         async def generate_json(self, prompt: str) -> dict:
+            if '"disagreements"' in prompt:
+                return {"disagreements": []}
             if '"requirements"' in prompt and '"missing_information"' not in prompt:
                 return {"requirements": []}
             return {
@@ -232,8 +235,11 @@ async def test_successful_orchestration_default_registry(isolate_test_environmen
         assert stored is not None
         assert stored.status == "completed"
         assert stored.result_json is not None
-        assert stored.result_json["degraded"] is True  # Synthesis placeholder marks degraded
+        assert stored.result_json["degraded"] is False
         assert len(stored.result_json["stage_results"]) == 8
+        assert stored.result_json["stage_results"][-1]["stage_name"] == "Synthesis and Gating"
+        assert stored.result_json["stage_results"][-1]["status"] == "run"
+        assert stored.result_json["synthesis"]
         assert stored.result_json["findings"] == []
         assert stored.result_json["requirements"] == []
 

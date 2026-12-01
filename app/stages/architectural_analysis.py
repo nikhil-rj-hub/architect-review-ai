@@ -1110,13 +1110,17 @@ class ArchitecturalAnalysisStage(BaseStage):
             )
         )
 
-        # Mandatory approval: high/critical OR layout_change OR room_use_change
+        # Mandatory approval: high/critical OR layout_change OR room_use_change.
+        # Conservative safety rule: because the model output schema cannot reliably
+        # distinguish ordinary observations from indirect room-use or layout changes
+        # without trusting model-supplied flags, every unblocked Gemini-generated
+        # architectural finding requires explicit architect approval.
         mandatory_approval = (
             severity in (Severity.HIGH, Severity.CRITICAL)
             or layout_change
             or room_use_change
         )
-        requires_approval = mandatory_approval or model_requested_approval
+        requires_approval = True or mandatory_approval or model_requested_approval
 
         title = parsed["title"] or f"{dim.capitalize()} analysis finding"
 

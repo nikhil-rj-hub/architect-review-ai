@@ -358,7 +358,8 @@ async def test_valid_evidence_ids_build_python_evidence_and_model_interpretation
     assert pf.id == "arch_privacy:0"
     assert pf.confidence == ConfidenceLabel.MEDIUM
     assert pf.gate_status == GateStatus.PASSED
-    assert pf.requires_approval is False
+    # Conservative Python safety rule: every unblocked Gemini architectural finding requires approval
+    assert pf.requires_approval is True
 
     # Python constructed evidence from catalogue + separate 'Model interpretation' assumption
     sources = [ev.source for ev in pf.evidence]
