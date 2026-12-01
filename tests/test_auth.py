@@ -302,6 +302,172 @@ def test_6b_both_headers_with_identical_valid_key_succeeds(auth_env):
     assert len(runner.enqueued_ids) == 1
 
 
+async def _send_raw_asgi_post(
+    path: str,
+    raw_headers: list[tuple[bytes, bytes]],
+    body: bytes = b'{"brief": "Duplicate raw ASGI header test."}',
+) -> tuple[int, bytes]:
+    """Invoke the ASGI app directly with raw header tuples to preserve duplicates."""
+    headers: list[tuple[bytes, bytes]] = [
+        (b"host", b"testserver"),
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        *raw_headers,
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    sent_body = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    status_code = 0
+    chunks: list[bytes] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status_code, b"".join(chunks)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_headers",
+    [
+        [
+            (b"x-api-key", TEST_APP_KEY.encode("utf-8")),
+            (b"x-api-key", WRONG_SUPPLIED_KEY.encode("utf-8")),
+        ],
+        [
+            (b"x-api-key", WRONG_SUPPLIED_KEY.encode("utf-8")),
+            (b"x-api-key", TEST_APP_KEY.encode("utf-8")),
+        ],
+        [
+            (b"x-api-key", TEST_APP_KEY.encode("utf-8")),
+            (b"x-api-key", b""),
+        ],
+    ],
+)
+async def test_6c_duplicate_x_api_key_headers_with_different_values_rejected_with_401(
+    auth_env,
+    raw_headers: list[tuple[bytes, bytes]],
+):
+    """6c. Two X-API-Key headers with different values (via raw ASGI) -> 401."""
+    _, runner, configure = auth_env
+    configure(app_env="production", app_api_key=TEST_APP_KEY)
+
+    status_code, _ = await _send_raw_asgi_post("/v1/reviews", raw_headers)
+
+    assert status_code == 401
+    assert runner.enqueued_ids == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw_headers",
+    [
+        [
+            (b"authorization", f"Bearer {TEST_APP_KEY}".encode("utf-8")),
+            (b"authorization", f"Bearer {WRONG_SUPPLIED_KEY}".encode("utf-8")),
+        ],
+        [
+            (b"authorization", f"Bearer {WRONG_SUPPLIED_KEY}".encode("utf-8")),
+            (b"authorization", f"Bearer {TEST_APP_KEY}".encode("utf-8")),
+        ],
+        [
+            (b"authorization", f"Bearer {TEST_APP_KEY}".encode("utf-8")),
+            (b"authorization", b"Basic invalid"),
+        ],
+    ],
+)
+async def test_6d_duplicate_authorization_headers_with_different_tokens_rejected_with_401(
+    auth_env,
+    raw_headers: list[tuple[bytes, bytes]],
+):
+    """6d. Two Authorization headers with different tokens (via raw ASGI) -> 401."""
+    _, runner, configure = auth_env
+    configure(app_env="production", app_api_key=TEST_APP_KEY)
+
+    status_code, _ = await _send_raw_asgi_post("/v1/reviews", raw_headers)
+
+    assert status_code == 401
+    assert runner.enqueued_ids == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("raw_headers", "expected_status", "expected_enqueued"),
+    [
+        (
+            [
+                (b"x-api-key", TEST_APP_KEY.encode("utf-8")),
+                (b"x-api-key", TEST_APP_KEY.encode("utf-8")),
+            ],
+            201,
+            1,
+        ),
+        (
+            [
+                (b"authorization", f"Bearer {TEST_APP_KEY}".encode("utf-8")),
+                (b"authorization", f"Bearer {TEST_APP_KEY}".encode("utf-8")),
+            ],
+            201,
+            1,
+        ),
+        (
+            [
+                (b"x-api-key", WRONG_SUPPLIED_KEY.encode("utf-8")),
+                (b"x-api-key", WRONG_SUPPLIED_KEY.encode("utf-8")),
+            ],
+            401,
+            0,
+        ),
+        (
+            [
+                (b"authorization", f"Bearer {WRONG_SUPPLIED_KEY}".encode("utf-8")),
+                (b"authorization", f"Bearer {WRONG_SUPPLIED_KEY}".encode("utf-8")),
+            ],
+            401,
+            0,
+        ),
+    ],
+)
+async def test_6e_duplicate_identical_headers_are_deterministic_and_secure(
+    auth_env,
+    raw_headers: list[tuple[bytes, bytes]],
+    expected_status: int,
+    expected_enqueued: int,
+):
+    """6e. Duplicate identical valid headers deterministically succeed; identical invalid ones return 401."""
+    _, runner, configure = auth_env
+    configure(app_env="production", app_api_key=TEST_APP_KEY)
+
+    status_code, _ = await _send_raw_asgi_post("/v1/reviews", raw_headers)
+
+    assert status_code == expected_status
+    assert len(runner.enqueued_ids) == expected_enqueued
+
+
 # ---------------------------------------------------------------------------
 # 7–10. Environment fail-closed rules (development, production, unknown)
 # ---------------------------------------------------------------------------

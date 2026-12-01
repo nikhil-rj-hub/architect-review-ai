@@ -301,3 +301,115 @@ def test_submit_review_database_failure_returns_503(isolate_test_environment):
     with session_factory() as session:
         count = session.query(ReviewRun).count()
         assert count == 0
+
+
+def test_submit_review_enqueue_failure_after_expire_and_rollback_uses_captured_scalars(
+    isolate_test_environment,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """9. Enqueue failure after session expire/rollback never triggers unprotected lazy ORM reads."""
+    session_factory, _ = isolate_test_environment
+
+    class _FailingRunner:
+        def enqueue(self, run_id: str) -> None:
+            raise RuntimeError("scheduler error")
+
+        async def recover_on_startup(self) -> tuple[list[str], list[str]]:
+            return [], []
+
+        async def shutdown(self) -> None:
+            return None
+
+    def _expire_and_fail_transition(
+        db: Session,
+        run_id: str,
+        *,
+        error_code: str,
+        message: str,
+    ):
+        # Simulate mark_pending_failed_if_still_pending expiring/rolling back ORM state,
+        # failing to confirm a transition, and subsequent queries failing.
+        db.expire_all()
+        db.rollback()
+        monkeypatch.setattr(
+            db,
+            "query",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                OperationalError("SELECT ...", {}, Exception("DB unavailable"))
+            ),
+        )
+        return None
+
+    app.dependency_overrides[get_review_runner] = lambda: _FailingRunner()
+    monkeypatch.setattr(
+        "app.api.reviews.fail_pending_run_if_still_pending",
+        _expire_and_fail_transition,
+    )
+
+    with TestClient(app) as client:
+        resp = client.post("/v1/reviews", json={"brief": "Brief during rollback edge case"})
+
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["status"] == ReviewStatus.PENDING.value
+    assert body["run_id"]
+    assert body["created_at"]
+
+    # Confirm the record created before enqueue failure remains persisted as pending
+    with session_factory() as session:
+        stored = get_review(session, body["run_id"])
+        assert stored is not None
+        assert stored.status == ReviewStatus.PENDING.value
+
+
+def test_submit_review_enqueue_failure_with_expired_updated_orm_does_not_crash(
+    isolate_test_environment,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """10. If updated ORM returned by fail_pending_run_if_still_pending is expired and reload fails, 201 is preserved safely."""
+    session_factory, _ = isolate_test_environment
+
+    class _FailingRunner:
+        def enqueue(self, run_id: str) -> None:
+            raise RuntimeError("scheduler error")
+
+        async def recover_on_startup(self) -> tuple[list[str], list[str]]:
+            return [], []
+
+        async def shutdown(self) -> None:
+            return None
+
+    def _return_expired_run_then_break_db(
+        db: Session,
+        run_id: str,
+        *,
+        error_code: str,
+        message: str,
+    ):
+        row = db.query(ReviewRun).filter(ReviewRun.id == run_id).first()
+        # Simulate a post-commit append_event rollback expiring `row` and breaking DB refresh
+        db.expire_all()
+        db.rollback()
+        monkeypatch.setattr(
+            db,
+            "execute",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                OperationalError("SELECT ...", {}, Exception("DB unavailable"))
+            ),
+        )
+        return row
+
+    app.dependency_overrides[get_review_runner] = lambda: _FailingRunner()
+    monkeypatch.setattr(
+        "app.api.reviews.fail_pending_run_if_still_pending",
+        _return_expired_run_then_break_db,
+    )
+
+    with TestClient(app) as client:
+        resp = client.post("/v1/reviews", json={"brief": "Expired updated ORM test"})
+
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["status"] == ReviewStatus.PENDING.value
+    assert body["run_id"]
+    assert body["created_at"]

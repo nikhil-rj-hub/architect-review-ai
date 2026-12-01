@@ -187,29 +187,39 @@ async def submit_review(
             detail="Internal server error",
         ) from None
 
+    # Capture scalar attributes immediately after creation so later db.expire_all()
+    # or db.rollback() calls cannot trigger unprotected lazy ORM reads.
+    run_id = run.id
+    created_at = _ensure_utc(run.created_at)
     latest_status = run.status
     try:
-        runner.enqueue(run.id)
+        runner.enqueue(run_id)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         err_type = type(exc).__name__
         logger.error(
             "Failed to enqueue review run '%s': %s",
-            run.id,
+            run_id,
             err_type,
         )
         updated = fail_pending_run_if_still_pending(
             db,
-            run.id,
+            run_id,
             error_code=err_type,
             message="Failed to schedule review execution.",
         )
         if updated is not None:
-            latest_status = updated.status
+            try:
+                latest_status = updated.status
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
         else:
             try:
-                refreshed = db.query(ReviewRun).filter(ReviewRun.id == run.id).first()
+                refreshed = db.query(ReviewRun).filter(ReviewRun.id == run_id).first()
                 if refreshed is not None:
                     latest_status = refreshed.status
             except Exception:
@@ -219,9 +229,9 @@ async def submit_review(
                     pass
 
     return ReviewCreateResponse(
-        run_id=run.id,
+        run_id=run_id,
         status=latest_status,
-        created_at=_ensure_utc(run.created_at),
+        created_at=created_at,
     )
 
 
