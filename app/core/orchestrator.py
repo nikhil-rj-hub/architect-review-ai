@@ -29,6 +29,7 @@ from app.db.persistence import (
     save_results,
     update_status,
 )
+from app.guard.evidence_gate import gate_findings
 from app.stages.base import StageOutput
 from app.stages.registry import StageRegistry, get_default_registry
 
@@ -116,8 +117,9 @@ def _merge_stage_output(accumulated: ReviewResult, output: StageOutput) -> Revie
             "Stage output must provide stage_result or at least one entry in stage_results."
         )
 
-    # 4. Merge components
-    new_findings = list(accumulated.findings) + list(output.findings)
+    # 4. Apply centralised deterministic evidence gate to incoming findings and merge
+    gated_incoming_findings = gate_findings(list(output.findings))
+    new_findings = list(accumulated.findings) + gated_incoming_findings
     new_requirements = list(accumulated.requirements) + list(output.requirements)
     new_disagreements = list(accumulated.disagreements) + list(output.disagreements)
     new_stage_results = list(accumulated.stage_results) + incoming_stage_results

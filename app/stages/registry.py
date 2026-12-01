@@ -5,8 +5,8 @@ from __future__ import annotations
 from app.llm.client import GeminiClient
 from app.stages.architectural_analysis import ArchitecturalAnalysisStage
 from app.stages.base import BaseStage
-from app.stages.placeholder import PlaceholderStage
 from app.stages.requirements import RequirementsExtractionStage
+from app.stages.synthesis import SynthesisAndGatingStage
 from app.stages.uncertainty import UncertaintyDetectionStage
 
 
@@ -63,7 +63,7 @@ class StageRegistry:
 
 
 def get_default_registry(gemini_client: GeminiClient | None = None) -> StageRegistry:
-    """Create and return default registry with requirements, uncertainty, architectural analysis, and synthesis placeholder.
+    """Create and return default registry with requirements, uncertainty, architectural analysis, and synthesis/gating.
 
     Construction performs no network calls, reads no .env file, and validates no
     credentials eagerly.
@@ -73,9 +73,6 @@ def get_default_registry(gemini_client: GeminiClient | None = None) -> StageRegi
             RequirementsExtractionStage(gemini_client=gemini_client),
             UncertaintyDetectionStage(gemini_client=gemini_client),
             ArchitecturalAnalysisStage(gemini_client=gemini_client),
-            PlaceholderStage(
-                stage_id="synthesis_and_gating",
-                name="Synthesis and Gating",
-            ),
+            SynthesisAndGatingStage(gemini_client=gemini_client),
         ]
     )

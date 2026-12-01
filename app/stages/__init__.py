@@ -11,6 +11,7 @@ from app.stages.registry import (
     get_default_registry,
 )
 from app.stages.requirements import RequirementsExtractionStage
+from app.stages.synthesis import SynthesisAndGatingStage
 from app.stages.uncertainty import UncertaintyDetectionStage
 
 __all__ = [
@@ -23,6 +24,7 @@ __all__ = [
     "StageOutput",
     "StageRegistry",
     "StageRegistryError",
+    "SynthesisAndGatingStage",
     "UncertaintyDetectionStage",
     "get_default_registry",
 ]
