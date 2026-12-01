@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from app.llm.client import GeminiClient
 from app.stages.base import BaseStage
 from app.stages.placeholder import PlaceholderStage
+from app.stages.requirements import RequirementsExtractionStage
 
 
 class StageRegistryError(ValueError):
@@ -58,14 +60,15 @@ class StageRegistry:
         return len(self._stages)
 
 
-def get_default_registry() -> StageRegistry:
-    """Create and return default registry with milestone placeholder stages."""
+def get_default_registry(gemini_client: GeminiClient | None = None) -> StageRegistry:
+    """Create and return default registry with requirements extraction and remaining placeholders.
+
+    Construction performs no network calls, reads no .env file, and validates no
+    credentials eagerly.
+    """
     return StageRegistry(
         stages=[
-            PlaceholderStage(
-                stage_id="requirements_extraction",
-                name="Requirements Extraction",
-            ),
+            RequirementsExtractionStage(gemini_client=gemini_client),
             PlaceholderStage(
                 stage_id="specialist_analysis",
                 name="Specialist Analysis",

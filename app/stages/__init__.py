@@ -9,12 +9,14 @@ from app.stages.registry import (
     StageRegistryError,
     get_default_registry,
 )
+from app.stages.requirements import RequirementsExtractionStage
 
 __all__ = [
     "BaseStage",
     "DuplicateStageIdError",
     "EmptyRegistryError",
     "PlaceholderStage",
+    "RequirementsExtractionStage",
     "StageOutput",
     "StageRegistry",
     "StageRegistryError",
