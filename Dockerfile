@@ -13,10 +13,12 @@ COPY fixtures/ ./fixtures/
 # Create data directory for SQLite (overridden by volume mount in production)
 RUN mkdir -p /data
 
+ENV APP_ENV=production
+ENV PYTHONUNBUFFERED=1
 ENV PORT=8000
 ENV DATABASE_URL=sqlite:////data/app.db
 
 EXPOSE ${PORT}
 
 # Single Uvicorn worker, bound to 0.0.0.0, port from $PORT
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers 1"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --workers 1"]
