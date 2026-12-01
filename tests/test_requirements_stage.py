@@ -586,7 +586,7 @@ async def test_default_registry_with_injected_fake_client_works_without_env(temp
         assert outcome.completed_stage_ids == [
             "requirements_extraction",
             "uncertainty_detection",
-            "specialist_analysis",
+            "architectural_analysis",
             "synthesis_and_gating",
         ]
         stored = get_review(session, run.id)

@@ -20,7 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.schemas_input import ReviewRequest
-from app.core.schemas_result import Event, ReviewResult
+from app.core.schemas_result import Event, ReviewResult, StageResult
 from app.db.models import ReviewRun, ReviewStatus, utc_now
 from app.db.persistence import (
     _get_required_decision_finding_ids,
@@ -106,11 +106,21 @@ def _merge_stage_output(accumulated: ReviewResult, output: StageOutput) -> Revie
     else:
         new_synthesis = accumulated.synthesis
 
-    # 3. Merge components
+    # 3. Collect and validate stage results (stage_result first when present, then stage_results)
+    incoming_stage_results: list[StageResult] = []
+    if output.stage_result is not None:
+        incoming_stage_results.append(output.stage_result)
+    incoming_stage_results.extend(output.stage_results)
+    if not incoming_stage_results:
+        raise StageExecutionError(
+            "Stage output must provide stage_result or at least one entry in stage_results."
+        )
+
+    # 4. Merge components
     new_findings = list(accumulated.findings) + list(output.findings)
     new_requirements = list(accumulated.requirements) + list(output.requirements)
     new_disagreements = list(accumulated.disagreements) + list(output.disagreements)
-    new_stage_results = list(accumulated.stage_results) + [output.stage_result]
+    new_stage_results = list(accumulated.stage_results) + incoming_stage_results
     new_missing = list(accumulated.missing_information) + list(output.missing_information)
     new_contradictions = list(accumulated.contradictions) + list(output.contradictions)
     new_questions = list(accumulated.clarification_questions) + list(output.clarification_questions)

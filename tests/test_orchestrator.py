@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -31,6 +32,8 @@ from app.core.orchestrator import (
     OrchestrationOutcome,
     ReviewIneligibleError,
     ReviewNotFoundError,
+    StageExecutionError,
+    _merge_stage_output,
     orchestrate_review,
 )
 from app.core.schemas_input import ReviewRequest
@@ -191,32 +194,46 @@ def isolate_test_environment(tmp_path: Path, monkeypatch):
 
 @pytest.mark.anyio
 async def test_successful_orchestration_default_registry(isolate_test_environment):
-    """Default placeholder stages execute and complete review."""
+    """Default registry stages execute in order with injected fake client and complete review."""
     session_factory, _ = isolate_test_environment
+
+    class _EmptyFakeGemini:
+        async def generate_json(self, prompt: str) -> dict:
+            if '"requirements"' in prompt and '"missing_information"' not in prompt:
+                return {"requirements": []}
+            return {
+                "missing_information": [],
+                "ambiguities": [],
+                "contradictions": [],
+                "trade_offs": [],
+                "clarification_questions": [],
+            }
+
+    registry = get_default_registry(gemini_client=_EmptyFakeGemini())  # type: ignore[arg-type]
 
     with session_factory() as session:
         run = create_review(session, ReviewRequest(brief="Design a modern medical clinic."))
         run_id = run.id
 
-        outcome = await orchestrate_review(session, run_id)
+        outcome = await orchestrate_review(session, run_id, registry=registry)
 
         assert outcome.run_id == run_id
         assert outcome.final_status == "completed"
         assert outcome.completed_stage_ids == [
             "requirements_extraction",
             "uncertainty_detection",
-            "specialist_analysis",
+            "architectural_analysis",
             "synthesis_and_gating",
         ]
         assert outcome.failed_stage_id is None
 
-        # Verify database record
+        # Verify database record (1 req + 1 unc + 5 arch dimensions + 1 synthesis = 8)
         stored = get_review(session, run_id)
         assert stored is not None
         assert stored.status == "completed"
         assert stored.result_json is not None
-        assert stored.result_json["degraded"] is True  # Placeholders mark degraded
-        assert len(stored.result_json["stage_results"]) == 4
+        assert stored.result_json["degraded"] is True  # Synthesis placeholder marks degraded
+        assert len(stored.result_json["stage_results"]) == 8
         assert stored.result_json["findings"] == []
         assert stored.result_json["requirements"] == []
 
@@ -1000,3 +1017,217 @@ async def test_secret_in_stage_exception_is_never_leaked(isolate_test_environmen
 
             # 3. Assert not in application logs
             assert secret_key not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Multi StageResult (StageOutput Option 2) Tests
+# ---------------------------------------------------------------------------
+
+
+def test_stage_output_rejects_empty_stage_results_and_extra_fields():
+    """StageOutput rejects missing stage_result+stage_results and preserves extra='forbid'."""
+    with pytest.raises(ValidationError):
+        StageOutput(stage_id="empty", success=True)
+
+    with pytest.raises(ValidationError):
+        StageOutput(stage_id="empty_list", success=True, stage_result=None, stage_results=[])
+
+    with pytest.raises(ValidationError):
+        StageOutput(
+            stage_id="extra_field",
+            success=True,
+            stage_result=StageResult(stage_name="S", status=StageStatus.RUN, reason="ok"),
+            unexpected_extra="forbidden",  # type: ignore[call-arg]
+        )
+
+    # _merge_stage_output also rejects an empty output even if Pydantic validation was bypassed
+    unvalidated = StageOutput.model_construct(
+        stage_id="bypassed",
+        success=True,
+        stage_result=None,
+        stage_results=[],
+        requirements=[],
+        findings=[],
+        disagreements=[],
+        missing_information=[],
+        contradictions=[],
+        clarification_questions=[],
+        errors=[],
+        synthesis=None,
+        degraded=False,
+    )
+    with pytest.raises(StageExecutionError):
+        _merge_stage_output(ReviewResult(), unvalidated)
+
+
+def test_merge_stage_output_single_multiple_both_and_no_mutation():
+    """Verify single stage_result, multiple stage_results, both combined, ordering, and immutability."""
+    initial = ReviewResult(
+        stage_results=[StageResult(stage_name="Existing", status=StageStatus.RUN, reason="done")]
+    )
+    initial_snapshot = initial.model_dump()
+
+    # 1. Single stage_result (existing behaviour)
+    out_single = StageOutput(
+        stage_id="s1",
+        success=True,
+        stage_result=StageResult(stage_name="Single", status=StageStatus.RUN, reason="ok"),
+    )
+    merged_1 = _merge_stage_output(initial, out_single)
+    assert [sr.stage_name for sr in merged_1.stage_results] == ["Existing", "Single"]
+    assert initial.model_dump() == initial_snapshot
+
+    # 2. Multiple stage_results only (stage_result=None)
+    out_multi = StageOutput(
+        stage_id="s2",
+        success=True,
+        stage_results=[
+            StageResult(stage_name="circulation", status=StageStatus.RUN, reason="ok"),
+            StageResult(stage_name="daylight", status=StageStatus.SKIPPED, reason="no windows"),
+            StageResult(stage_name="privacy", status=StageStatus.DEGRADED, reason="partial"),
+        ],
+    )
+    merged_2 = _merge_stage_output(merged_1, out_multi)
+    assert [sr.stage_name for sr in merged_2.stage_results] == [
+        "Existing",
+        "Single",
+        "circulation",
+        "daylight",
+        "privacy",
+    ]
+    assert [sr.status for sr in merged_2.stage_results[2:]] == [
+        StageStatus.RUN,
+        StageStatus.SKIPPED,
+        StageStatus.DEGRADED,
+    ]
+
+    # 3. Both stage_result and stage_results together -> stage_result first, then stage_results in order
+    out_both = StageOutput(
+        stage_id="s3",
+        success=True,
+        stage_result=StageResult(stage_name="Overall", status=StageStatus.RUN, reason="summary"),
+        stage_results=[
+            StageResult(stage_name="clearance", status=StageStatus.RUN, reason="ok"),
+            StageResult(stage_name="adjacency", status=StageStatus.RUN, reason="ok"),
+        ],
+    )
+    merged_2_snapshot = merged_2.model_dump()
+    merged_3 = _merge_stage_output(merged_2, out_both)
+    assert [sr.stage_name for sr in merged_3.stage_results] == [
+        "Existing",
+        "Single",
+        "circulation",
+        "daylight",
+        "privacy",
+        "Overall",
+        "clearance",
+        "adjacency",
+    ]
+    assert merged_2.model_dump() == merged_2_snapshot
+
+
+@pytest.mark.anyio
+async def test_orchestrator_persists_multiple_stage_results_in_order(isolate_test_environment):
+    """One stage emitting 5 dimension stage_results persists them in exact order between other stages."""
+    session_factory, _ = isolate_test_environment
+
+    class FiveDimensionStage(BaseStage):
+        @property
+        def stage_id(self) -> str:
+            return "multi_dim"
+
+        @property
+        def name(self) -> str:
+            return "Multi Dimension"
+
+        async def execute(
+            self,
+            request: ReviewRequest,
+            accumulated_result: ReviewResult,
+        ) -> StageOutput:
+            return StageOutput(
+                stage_id=self.stage_id,
+                success=True,
+                stage_results=[
+                    StageResult(stage_name="circulation", status=StageStatus.RUN, reason="ok"),
+                    StageResult(stage_name="daylight", status=StageStatus.SKIPPED, reason="no north"),
+                    StageResult(stage_name="privacy", status=StageStatus.RUN, reason="ok"),
+                    StageResult(stage_name="clearance", status=StageStatus.DEGRADED, reason="scale unknown"),
+                    StageResult(stage_name="adjacency", status=StageStatus.RUN, reason="ok"),
+                ],
+                degraded=True,
+            )
+
+    registry = StageRegistry(
+        [
+            DummyStage("s_before", "Before Stage"),
+            FiveDimensionStage(),
+            DummyStage("s_after", "After Stage"),
+        ]
+    )
+
+    with session_factory() as session:
+        run = create_review(session, ReviewRequest(brief="Multi-dimension test."))
+        outcome = await orchestrate_review(session, run.id, registry)
+
+        assert outcome.final_status == "completed"
+        assert outcome.completed_stage_ids == ["s_before", "multi_dim", "s_after"]
+
+        stored = get_review(session, run.id)
+        assert stored is not None
+        assert [sr["stage_name"] for sr in stored.result_json["stage_results"]] == [
+            "Before Stage",
+            "circulation",
+            "daylight",
+            "privacy",
+            "clearance",
+            "adjacency",
+            "After Stage",
+        ]
+
+
+@pytest.mark.anyio
+async def test_stage_results_100_item_limit_enforced_and_preserves_prior_results(
+    isolate_test_environment,
+):
+    """Exceeding the 100-item stage_results limit fails merge cleanly and preserves earlier results."""
+    session_factory, _ = isolate_test_environment
+
+    class OverflowStageResultsStage(BaseStage):
+        @property
+        def stage_id(self) -> str:
+            return "overflow_sr"
+
+        @property
+        def name(self) -> str:
+            return "Overflow Stage Results"
+
+        async def execute(
+            self,
+            request: ReviewRequest,
+            accumulated_result: ReviewResult,
+        ) -> StageOutput:
+            return StageOutput(
+                stage_id=self.stage_id,
+                success=True,
+                stage_results=[
+                    StageResult(stage_name=f"dim_{i}", status=StageStatus.RUN, reason="ok")
+                    for i in range(100)
+                ],
+            )
+
+    # Stage 1 adds 1 stage_result; Stage 2 attempts to add 100 more -> total 101 > 100
+    registry = StageRegistry([DummyStage("s1", "First Stage"), OverflowStageResultsStage()])
+
+    with session_factory() as session:
+        run = create_review(session, ReviewRequest(brief="Limit test."))
+        outcome = await orchestrate_review(session, run.id, registry)
+
+        assert outcome.final_status == "failed"
+        assert outcome.completed_stage_ids == ["s1"]
+        assert outcome.failed_stage_id == "overflow_sr"
+
+        stored = get_review(session, run.id)
+        assert stored is not None
+        assert stored.status == "failed"
+        assert [sr["stage_name"] for sr in stored.result_json["stage_results"]] == ["First Stage"]

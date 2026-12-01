@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.schemas_input import ReviewRequest
 from app.core.schemas_result import (
@@ -27,7 +27,8 @@ class StageOutput(BaseModel):
 
     stage_id: str
     success: bool
-    stage_result: StageResult
+    stage_result: StageResult | None = None
+    stage_results: list[StageResult] = Field(default_factory=list)
     requirements: list[Requirement] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
     disagreements: list[Disagreement] = Field(default_factory=list)
@@ -37,6 +38,14 @@ class StageOutput(BaseModel):
     errors: list[str] = Field(default_factory=list)
     synthesis: str | None = None
     degraded: bool = False
+
+    @model_validator(mode="after")
+    def validate_has_stage_result(self) -> StageOutput:
+        if self.stage_result is None and not self.stage_results:
+            raise ValueError(
+                "StageOutput must provide stage_result or at least one entry in stage_results."
+            )
+        return self
 
 
 class BaseStage(ABC):
