@@ -6,6 +6,7 @@ from app.llm.client import GeminiClient
 from app.stages.base import BaseStage
 from app.stages.placeholder import PlaceholderStage
 from app.stages.requirements import RequirementsExtractionStage
+from app.stages.uncertainty import UncertaintyDetectionStage
 
 
 class StageRegistryError(ValueError):
@@ -69,6 +70,7 @@ def get_default_registry(gemini_client: GeminiClient | None = None) -> StageRegi
     return StageRegistry(
         stages=[
             RequirementsExtractionStage(gemini_client=gemini_client),
+            UncertaintyDetectionStage(gemini_client=gemini_client),
             PlaceholderStage(
                 stage_id="specialist_analysis",
                 name="Specialist Analysis",

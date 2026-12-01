@@ -204,6 +204,7 @@ async def test_successful_orchestration_default_registry(isolate_test_environmen
         assert outcome.final_status == "completed"
         assert outcome.completed_stage_ids == [
             "requirements_extraction",
+            "uncertainty_detection",
             "specialist_analysis",
             "synthesis_and_gating",
         ]
@@ -215,7 +216,7 @@ async def test_successful_orchestration_default_registry(isolate_test_environmen
         assert stored.status == "completed"
         assert stored.result_json is not None
         assert stored.result_json["degraded"] is True  # Placeholders mark degraded
-        assert len(stored.result_json["stage_results"]) == 3
+        assert len(stored.result_json["stage_results"]) == 4
         assert stored.result_json["findings"] == []
         assert stored.result_json["requirements"] == []
 

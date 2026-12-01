@@ -10,6 +10,7 @@ from app.stages.registry import (
     get_default_registry,
 )
 from app.stages.requirements import RequirementsExtractionStage
+from app.stages.uncertainty import UncertaintyDetectionStage
 
 __all__ = [
     "BaseStage",
@@ -20,5 +21,6 @@ __all__ = [
     "StageOutput",
     "StageRegistry",
     "StageRegistryError",
+    "UncertaintyDetectionStage",
     "get_default_registry",
 ]
